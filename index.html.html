@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Record Audio Message</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #f6f4fb;
+      color: #252238;
+      font-family: Arial, sans-serif;
+    }
+    .card {
+      max-width: 680px;
+      margin: 0 auto;
+      background: white;
+      border: 1px solid #ded9eb;
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: 0 10px 30px rgba(48,37,76,.08);
+    }
+    h1 { margin: 0 0 10px; text-align: center; }
+    .intro { color: #6c6780; text-align: center; line-height: 1.5; }
+    .status {
+      text-align: center;
+      font-weight: 700;
+      margin: 24px 0 10px;
+    }
+    .timer {
+      text-align: center;
+      font-size: 34px;
+      font-weight: 700;
+      margin-bottom: 18px;
+      font-variant-numeric: tabular-nums;
+    }
+    .buttons {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    button {
+      border: 0;
+      border-radius: 11px;
+      padding: 13px 18px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .primary { background: #7357a6; color: white; }
+    .danger { background: #f6dddd; color: #9d3030; }
+    .secondary { background: #ece8f5; color: #252238; }
+    audio { width: 100%; margin-top: 20px; display: none; }
+    label { display: block; font-weight: 700; margin: 22px 0 8px; }
+    textarea {
+      width: 100%;
+      min-height: 110px;
+      resize: vertical;
+      border: 1px solid #ded9eb;
+      border-radius: 10px;
+      padding: 12px;
+      font: inherit;
+    }
+    .send { width: 100%; margin-top: 18px; }
+    .message {
+      display: none;
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: 10px;
+      line-height: 1.45;
+    }
+    .success { display: block; background: #e5f5eb; color: #247a49; }
+    .error { display: block; background: #fae8e8; color: #a83737; }
+    .note { color: #6c6780; font-size: 13px; text-align: center; margin-top: 14px; }
+    iframe { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Record an audio message</h1>
+    <p class="intro">Record directly on this page, listen to your message, and send it.</p>
+
+    <div id="status" class="status">Ready to record</div>
+    <div id="timer" class="timer">00:00</div>
+
+    <div class="buttons">
+      <button id="startButton" class="primary" type="button">🎤 Record</button>
+      <button id="stopButton" class="danger" type="button" disabled>Stop</button>
+      <button id="resetButton" class="secondary" type="button" disabled>Record again</button>
+    </div>
+
+    <audio id="preview" controls></audio>
+
+    <label for="comments">Comments (optional)</label>
+    <textarea id="comments" placeholder="Add a final note..."></textarea>
+
+    <button id="sendButton" class="primary send" type="button" disabled>Send audio</button>
+
+    <div id="message" class="message"></div>
+    <div class="note">This page must be opened using HTTPS in Chrome, Safari, Edge, or Firefox.</div>
+
+    <form id="uploadForm" method="post" target="uploadFrame">
+      <input type="hidden" name="audioBase64" id="audioBase64">
+      <input type="hidden" name="mimeType" id="mimeType">
+      <input type="hidden" name="originalName" id="originalName">
+      <input type="hidden" name="durationSeconds" id="durationSeconds">
+      <input type="hidden" name="comments" id="commentsHidden">
+    </form>
+
+    <iframe name="uploadFrame" id="uploadFrame"></iframe>
+  </div>
+
+  <script>
+    /*
+      IMPORTANT:
+      Replace the value below with your deployed Apps Script /exec URL.
+    */
+    var APPS_SCRIPT_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbxlTKwHKqkxMF_bYB6QjtxT-I73Jl8tgbt1jH1MMsS-/dev';
+
+    var recorder = null;
+    var stream = null;
+    var chunks = [];
+    var audioBlob = null;
+    var startedAt = 0;
+    var durationSeconds = 0;
+    var timerInterval = null;
+
+    var startButton = document.getElementById('startButton');
+    var stopButton = document.getElementById('stopButton');
+    var resetButton = document.getElementById('resetButton');
+    var sendButton = document.getElementById('sendButton');
+    var preview = document.getElementById('preview');
+    var statusElement = document.getElementById('status');
+    var timerElement = document.getElementById('timer');
+    var messageElement = document.getElementById('message');
+    var uploadForm = document.getElementById('uploadForm');
+
+    startButton.addEventListener('click', startRecording);
+    stopButton.addEventListener('click', stopRecording);
+    resetButton.addEventListener('click', resetRecording);
+    sendButton.addEventListener('click', sendRecording);
+    window.addEventListener('message', receiveUploadResult);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      startButton.disabled = true;
+      showError('This browser does not support direct audio recording. Open the page in a current version of Chrome, Safari, Edge, or Firefox.');
+    }
+
+    async function startRecording() {
+      clearMessage();
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+        var preferredTypes = [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/ogg;codecs=opus',
+          'audio/mp4'
+        ];
+
+        var selectedType = '';
+        for (var i = 0; i < preferredTypes.length; i++) {
+          if (MediaRecorder.isTypeSupported(preferredTypes[i])) {
+            selectedType = preferredTypes[i];
+            break;
+          }
+        }
+
+        recorder = selectedType
+          ? new MediaRecorder(stream, { mimeType: selectedType })
+          : new MediaRecorder(stream);
+
+        chunks = [];
+
+        recorder.ondataavailable = function(event) {
+          if (event.data && event.data.size > 0) {
+            chunks.push(event.data);
+          }
+        };
+
+        recorder.onstop = function() {
+          audioBlob = new Blob(chunks, {
+            type: recorder.mimeType || selectedType || 'audio/webm'
+          });
+
+          preview.src = URL.createObjectURL(audioBlob);
+          preview.style.display = 'block';
+          stopTracks();
+
+          statusElement.textContent = 'Recording ready';
+          resetButton.disabled = false;
+          sendButton.disabled = false;
+        };
+
+        recorder.start();
+        startedAt = Date.now();
+        durationSeconds = 0;
+
+        timerInterval = setInterval(updateTimer, 250);
+        updateTimer();
+
+        statusElement.textContent = 'Recording...';
+        startButton.disabled = true;
+        stopButton.disabled = false;
+        resetButton.disabled = true;
+        sendButton.disabled = true;
+      } catch (error) {
+        showError('Microphone access failed: ' + friendlyError(error));
+      }
+    }
+
+    function stopRecording() {
+      if (!recorder || recorder.state !== 'recording') return;
+
+      durationSeconds = Math.max(
+        1,
+        Math.round((Date.now() - startedAt) / 1000)
+      );
+
+      clearInterval(timerInterval);
+      recorder.stop();
+      stopButton.disabled = true;
+    }
+
+    function resetRecording() {
+      clearInterval(timerInterval);
+      stopTracks();
+
+      if (preview.src) {
+        URL.revokeObjectURL(preview.src);
+      }
+
+      recorder = null;
+      chunks = [];
+      audioBlob = null;
+      durationSeconds = 0;
+      startedAt = 0;
+
+      preview.src = '';
+      preview.style.display = 'none';
+      timerElement.textContent = '00:00';
+      statusElement.textContent = 'Ready to record';
+
+      startButton.disabled = false;
+      stopButton.disabled = true;
+      resetButton.disabled = true;
+      sendButton.disabled = true;
+      clearMessage();
+    }
+
+    function sendRecording() {
+      if (!audioBlob) {
+        showError('Record an audio message before sending.');
+        return;
+      }
+
+      if (APPS_SCRIPT_WEB_APP_URL.indexOf('PASTE_YOUR_') === 0) {
+        showError('The Apps Script web-app URL has not been added to Frontend.html.');
+        return;
+      }
+
+      if (audioBlob.size > 24 * 1024 * 1024) {
+        showError('The recording is too large. Please keep it under 24 MB.');
+        return;
+      }
+
+      sendButton.disabled = true;
+      resetButton.disabled = true;
+      startButton.disabled = true;
+      sendButton.textContent = 'Sending...';
+      statusElement.textContent = 'Uploading and transcribing...';
+      clearMessage();
+
+      var reader = new FileReader();
+
+      reader.onloadend = function() {
+        var mimeType = audioBlob.type || 'audio/webm';
+        var extension = extensionForMimeType(mimeType);
+
+        document.getElementById('audioBase64').value =
+          String(reader.result).split(',')[1];
+        document.getElementById('mimeType').value = mimeType;
+        document.getElementById('originalName').value =
+          'recording.' + extension;
+        document.getElementById('durationSeconds').value =
+          String(durationSeconds);
+        document.getElementById('commentsHidden').value =
+          document.getElementById('comments').value.trim();
+
+        uploadForm.action = APPS_SCRIPT_WEB_APP_URL;
+        uploadForm.submit();
+      };
+
+      reader.readAsDataURL(audioBlob);
+    }
+
+    function receiveUploadResult(event) {
+      var data = event.data;
+
+      if (!data || data.type !== 'audio-upload-result') return;
+
+      if (data.success) {
+        statusElement.textContent = 'Submitted';
+        sendButton.textContent = 'Sent';
+        messageElement.className = 'message success';
+        messageElement.textContent = data.message || 'Audio sent successfully.';
+      } else {
+        statusElement.textContent = 'Submission failed';
+        sendButton.disabled = false;
+        resetButton.disabled = false;
+        sendButton.textContent = 'Send audio';
+        showError(data.message || 'The audio could not be saved.');
+      }
+    }
+
+    function stopTracks() {
+      if (!stream) return;
+
+      stream.getTracks().forEach(function(track) {
+        track.stop();
+      });
+
+      stream = null;
+    }
+
+    function updateTimer() {
+      var elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      var minutes = Math.floor(elapsed / 60);
+      var seconds = elapsed % 60;
+
+      timerElement.textContent =
+        pad(minutes) + ':' + pad(seconds);
+    }
+
+    function pad(number) {
+      return number < 10 ? '0' + number : String(number);
+    }
+
+    function extensionForMimeType(mimeType) {
+      var clean = String(mimeType).split(';')[0];
+
+      var map = {
+        'audio/webm': 'webm',
+        'audio/ogg': 'ogg',
+        'audio/mp4': 'm4a',
+        'audio/mpeg': 'mp3',
+        'audio/wav': 'wav'
+      };
+
+      return map[clean] || 'webm';
+    }
+
+    function friendlyError(error) {
+      if (!error) return 'Unknown browser error.';
+
+      if (error.name === 'NotAllowedError') {
+        return 'Permission was denied. Allow microphone access in the browser address bar and reload the page.';
+      }
+
+      if (error.name === 'NotFoundError') {
+        return 'No microphone was found.';
+      }
+
+      if (error.name === 'NotReadableError') {
+        return 'The microphone is being used by another application.';
+      }
+
+      return error.message || String(error);
+    }
+
+    function showError(text) {
+      messageElement.className = 'message error';
+      messageElement.textContent = text;
+    }
+
+    function clearMessage() {
+      messageElement.className = 'message';
+      messageElement.textContent = '';
+    }
+  </script>
+</body>
+</html>
